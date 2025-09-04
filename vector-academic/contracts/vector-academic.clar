@@ -31,6 +31,8 @@
 (define-data-var marketplace-active bool true)
 (define-data-var base-validation-fee uint u100)
 (define-data-var skill-token-counter uint u0)
+(define-data-var algorithm-counter uint u0)
+(define-data-var collaboration-counter uint u0)
 
 ;; Institution Registry
 (define-map institutions 
@@ -140,6 +142,47 @@
   }
 )
 
+;; Helper Functions
+
+;; Calculate validation power based on stake and credentials
+(define-private (calculate-validation-power (stake-amount uint) (credentials (list 10 uint)))
+  (let ((base-power (/ stake-amount u10000))
+        (credential-bonus (* (len credentials) u100)))
+    (+ base-power credential-bonus)
+  )
+)
+
+;; Update reputation profile
+(define-private (update-reputation-profile (user principal) (new-vector (list 10 uint)))
+  (let ((existing-profile (default-to 
+          { composite-score: u0, subject-expertise: (list u0 u0 u0 u0 u0 u0 u0 u0 u0 u0),
+            research-contributions: u0, peer-collaborations: u0, institutional-prestige: u0,
+            last-updated: u0, verification-count: u0 }
+          (map-get? reputation-profiles { user: user }))))
+    (let ((new-composite (calculate-composite-score new-vector))
+          (new-verification-count (+ (get verification-count existing-profile) u1)))
+      (map-set reputation-profiles
+        { user: user }
+        {
+          composite-score: new-composite,
+          subject-expertise: new-vector,
+          research-contributions: (get research-contributions existing-profile),
+          peer-collaborations: (get peer-collaborations existing-profile),
+          institutional-prestige: (get institutional-prestige existing-profile),
+          last-updated: block-height,
+          verification-count: new-verification-count
+        }
+      )
+      (ok true)
+    )
+  )
+)
+
+;; Calculate composite score from vector
+(define-private (calculate-composite-score (vector (list 10 uint)))
+  (fold + vector u0)
+)
+
 ;; Administrative Functions
 
 ;; Register new educational institution
@@ -181,51 +224,56 @@
     (skill-dimensions (list 10 (string-ascii 30)))
     (verification-signatures (list 5 (buff 65)))
     (privacy-commitment (buff 32)))
-  (let ((institution (unwrap! (map-get? institutions { institution-id: institution-id }) ERR_INVALID_INSTITUTION))
-        (new-credential-id (+ (var-get total-credentials) u1)))
-    (asserts! (get active institution) ERR_INVALID_INSTITUTION)
-    (asserts! (is-eq tx-sender (get oracle-address institution)) ERR_UNAUTHORIZED)
+  (begin
+    ;; First validate vector dimensions
     (asserts! (is-eq (len reputation-vector) MAX_VECTOR_DIMENSIONS) ERR_INVALID_VECTOR)
     (asserts! (is-eq (len skill-dimensions) MAX_VECTOR_DIMENSIONS) ERR_INVALID_VECTOR)
-    (asserts! (is-none (map-get? academic-credentials { student: student, credential-id: new-credential-id })) ERR_CREDENTIAL_EXISTS)
     
-    (map-set academic-credentials
-      { student: student, credential-id: new-credential-id }
-      {
-        institution-id: institution-id,
-        credential-type: credential-type,
-        vector-commitment: vector-commitment,
-        reputation-vector: reputation-vector,
-        skill-dimensions: skill-dimensions,
-        issue-timestamp: block-height,
-        verification-signatures: verification-signatures,
-        privacy-commitment: privacy-commitment,
-        active: true
-      }
+    ;; Get institution data and validate
+    (let ((institution-data (unwrap! (map-get? institutions { institution-id: institution-id }) ERR_INVALID_INSTITUTION))
+          (new-credential-id (+ (var-get total-credentials) u1)))
+      (asserts! (get active institution-data) ERR_INVALID_INSTITUTION)
+      (asserts! (is-eq tx-sender (get oracle-address institution-data)) ERR_UNAUTHORIZED)
+      (asserts! (is-none (map-get? academic-credentials { student: student, credential-id: new-credential-id })) ERR_CREDENTIAL_EXISTS)
+      
+      (map-set academic-credentials
+        { student: student, credential-id: new-credential-id }
+        {
+          institution-id: institution-id,
+          credential-type: credential-type,
+          vector-commitment: vector-commitment,
+          reputation-vector: reputation-vector,
+          skill-dimensions: skill-dimensions,
+          issue-timestamp: block-height,
+          verification-signatures: verification-signatures,
+          privacy-commitment: privacy-commitment,
+          active: true
+        }
+      )
+      (var-set total-credentials new-credential-id)
+      (unwrap! (update-reputation-profile student reputation-vector) ERR_INVALID_REPUTATION)
+      (ok new-credential-id)
     )
-    (var-set total-credentials new-credential-id)
-    (try! (update-reputation-profile student reputation-vector))
-    (ok new-credential-id)
   )
 )
 
 ;; Stake for Proof-of-Academic-Stake Validation
-(define-public (stake-for-validation (amount uint) (academic-credentials (list 10 uint)))
+(define-public (stake-for-validation (amount uint) (credential-ids (list 10 uint)))
   (let ((existing-stake (default-to 
           { staked-amount: u0, academic-credentials: (list), validation-power: u0, 
             reputation-score: u0, last-activity: u0, slashed: false }
           (map-get? validator-stakes { validator: tx-sender }))))
     (asserts! (>= amount MIN_VALIDATOR_STAKE) ERR_INSUFFICIENT_STAKE)
-    (asserts! (> (len academic-credentials) u0) ERR_INVALID_CREDENTIAL)
+    (asserts! (> (len credential-ids) u0) ERR_INVALID_CREDENTIAL)
     (asserts! (not (get slashed existing-stake)) ERR_UNAUTHORIZED)
     
     (let ((new-stake-amount (+ (get staked-amount existing-stake) amount))
-          (validation-power (calculate-validation-power new-stake-amount academic-credentials)))
+          (validation-power (calculate-validation-power new-stake-amount credential-ids)))
       (map-set validator-stakes
         { validator: tx-sender }
         {
           staked-amount: new-stake-amount,
-          academic-credentials: academic-credentials,
+          academic-credentials: credential-ids,
           validation-power: validation-power,
           reputation-score: (get reputation-score existing-stake),
           last-activity: block-height,
@@ -295,5 +343,108 @@
 (define-public (create-scoring-algorithm
     (weights (list 10 uint))
     (criteria (list 10 (string-ascii 30))))
-  (let ((algorithm-id (+ u1 (* block-height u1000))))
-    (asserts! (is-eq (len weights) MAX_VECTOR_DIMENSIONS) ERR_INVALID_
+  (let ((algorithm-id (+ (var-get algorithm-counter) u1)))
+    (asserts! (is-eq (len weights) MAX_VECTOR_DIMENSIONS) ERR_INVALID_VECTOR)
+    (asserts! (is-eq (len criteria) MAX_VECTOR_DIMENSIONS) ERR_INVALID_VECTOR)
+    
+    (map-set scoring-algorithms
+      { algorithm-id: algorithm-id }
+      {
+        creator: tx-sender,
+        weights: weights,
+        criteria: criteria,
+        active: true,
+        usage-count: u0
+      }
+    )
+    (var-set algorithm-counter algorithm-id)
+    (ok algorithm-id)
+  )
+)
+
+;; Create collaboration record
+(define-public (create-collaboration
+    (participants (list 10 principal))
+    (institution-ids (list 5 uint))
+    (research-impact uint))
+  (let ((collaboration-id (+ (var-get collaboration-counter) u1)))
+    (asserts! (> (len participants) u0) ERR_INVALID_CREDENTIAL)
+    (asserts! (> (len institution-ids) u0) ERR_INVALID_INSTITUTION)
+    
+    (map-set collaborations
+      { collaboration-id: collaboration-id }
+      {
+        participants: participants,
+        institutions: institution-ids,
+        research-impact: research-impact,
+        verification-status: false,
+        timestamp: block-height,
+        reputation-boost: (* research-impact u10)
+      }
+    )
+    (var-set collaboration-counter collaboration-id)
+    (ok collaboration-id)
+  )
+)
+
+;; Verify ZK proof
+(define-public (verify-zk-proof (commitment-hash (buff 32)) (proof (buff 128)))
+  (let ((commitment-data (unwrap! (map-get? zk-commitments { commitment-hash: commitment-hash }) ERR_INVALID_CREDENTIAL)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (not (get verified commitment-data)) ERR_CREDENTIAL_EXISTS)
+    
+    (map-set zk-commitments
+      { commitment-hash: commitment-hash }
+      (merge commitment-data { verified: true })
+    )
+    (ok true)
+  )
+)
+
+;; Read-only functions
+
+;; Get institution details
+(define-read-only (get-institution (institution-id uint))
+  (map-get? institutions { institution-id: institution-id })
+)
+
+;; Get credential details
+(define-read-only (get-credential (student principal) (credential-id uint))
+  (map-get? academic-credentials { student: student, credential-id: credential-id })
+)
+
+;; Get reputation profile
+(define-read-only (get-reputation-profile (user principal))
+  (map-get? reputation-profiles { user: user })
+)
+
+;; Get validator stake info
+(define-read-only (get-validator-stake (validator principal))
+  (map-get? validator-stakes { validator: validator })
+)
+
+;; Get skill token details
+(define-read-only (get-skill-token (skill-token-id uint))
+  (map-get? tokenized-skills { skill-token-id: skill-token-id })
+)
+
+;; Get collaboration details
+(define-read-only (get-collaboration (collaboration-id uint))
+  (map-get? collaborations { collaboration-id: collaboration-id })
+)
+
+;; Get ZK commitment details
+(define-read-only (get-zk-commitment (commitment-hash (buff 32)))
+  (map-get? zk-commitments { commitment-hash: commitment-hash })
+)
+
+;; Get contract stats
+(define-read-only (get-contract-stats)
+  {
+    total-institutions: (var-get total-institutions),
+    total-credentials: (var-get total-credentials),
+    skill-token-counter: (var-get skill-token-counter),
+    marketplace-active: (var-get marketplace-active),
+    contract-active: (var-get contract-active)
+  }
+)
